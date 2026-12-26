@@ -25,6 +25,7 @@ mkdir -p "$(dirname "$TARGET")" "$(dirname "$START")"
 cat > "$TARGET" <<'PYTHON'
 #!/usr/bin/env python3
 """Also announces Spotifast as 'spotify' on D-Bus (MPRIS forwarding)."""
+import os
 import sys
 from gi.repository import Gio, GLib
 
@@ -68,6 +69,11 @@ XML = """<node>
  <property name="CanSeek" type="b" access="read"/>
  <property name="CanControl" type="b" access="read"/>
 </interface></node>"""
+
+if not sys.stdout.isatty():  # started in the background: write a log file
+    os.makedirs(os.path.expanduser("~/.cache"), exist_ok=True)
+    sys.stdout = sys.stderr = open(os.path.expanduser("~/.cache/spotifast-bridge.log"), "w", buffering=1)
+print("Bridge started, waiting for Spotifast ...", flush=True)
 
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
 loop = GLib.MainLoop()
@@ -143,9 +149,9 @@ def set_active(active):
     global owner_id
     if active and not owner_id:
         owner_id = Gio.bus_own_name_on_connection(
-            bus, DST, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+            bus, DST, Gio.BusNameOwnerFlags.NONE,  # wait in line if the name is taken
             lambda *a: print("Bridge active", flush=True),
-            lambda *a: print("Name 'spotify' is already taken (official app open?)",
+            lambda *a: print("Name 'spotify' is taken (official app open?), waiting ...",
                              file=sys.stderr, flush=True))
     elif not active and owner_id:
         Gio.bus_unown_name(owner_id)

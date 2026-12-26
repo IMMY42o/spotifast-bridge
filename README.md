@@ -32,12 +32,13 @@ bash install.sh uninstall
 
 - Tried on Linux Mint with LabyMod.
 - Other distributions, games and Flatpak installations are untested.
-- The official Spotify app takes the name `spotify` while it is running, so close it first.
+- While the official Spotify app is running it takes the name `spotify`. The bridge waits and takes over once you close it.
 
 ## Troubleshooting
 
 ```bash
 pgrep -af spotifast_bridge
+cat ~/.cache/spotifast-bridge.log
 dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames | grep -i mpris
 ```
 
