@@ -27,6 +27,7 @@ cat > "$TARGET" <<'PYTHON'
 """Also announces Spotifast as 'spotify' on D-Bus (MPRIS forwarding)."""
 import os
 import sys
+import time
 from gi.repository import Gio, GLib
 
 SRC = "org.mpris.MediaPlayer2.spotifast"
@@ -80,9 +81,62 @@ loop = GLib.MainLoop()
 owner_id = 0
 
 
-def call_src(iface, method, args, reply_type=None):
-    return bus.call_sync(SRC, PATH, iface, method, args, reply_type,
+def call_src(dest, iface, method, args, reply_type=None):
+    return bus.call_sync(dest, PATH, iface, method, args, reply_type,
                          Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+
+
+def ask_bus(method, args):
+    return bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                         "org.freedesktop.DBus", method, args, None,
+                         Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+
+
+def is_playing(dest):
+    try:
+        res = call_src(dest, PROPS, "Get", GLib.Variant("(ss)", (IFACES[1], "PlaybackStatus")))
+        return res.unpack()[0] == "Playing"
+    except GLib.Error:
+        return False
+
+
+official = (0.0, None)  # (time of the last search, connection of the official app)
+
+
+def find_official():
+    """Find the official Spotify app, even though the bridge holds its name."""
+    global official
+    if time.monotonic() - official[0] < 3:
+        return official[1]
+    found = None
+    for name in ask_bus("ListNames", None):
+        if not name.startswith(":") or name == bus.get_unique_name():
+            continue
+        try:
+            pid = ask_bus("GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)))
+            with open(f"/proc/{pid}/comm") as f:
+                if f.read().strip() != "spotify":
+                    continue
+            # Only the connection that really offers the player answers this
+            bus.call_sync(name, PATH, PROPS, "Get",
+                          GLib.Variant("(ss)", (IFACES[1], "PlaybackStatus")), None,
+                          Gio.DBusCallFlags.NONE, 300, None)
+            found = name
+            break
+        except (GLib.Error, OSError):
+            continue
+    official = (time.monotonic(), found)
+    return found
+
+
+def source():
+    """Who to show: whoever is playing, Spotifast first."""
+    if running and is_playing(SRC):
+        return SRC
+    other = find_official()
+    if other and (not running or is_playing(other)):
+        return other
+    return SRC if running else None
 
 
 def spotify_metadata(meta):
@@ -102,31 +156,69 @@ def spotify_metadata(meta):
     return GLib.Variant("a{sv}", data)
 
 
+running = False  # is Spotifast open right now?
+# Shown while Spotifast is closed or has no track, so that LabyMod never gets an error
+last_metadata = GLib.Variant("a{sv}", {
+    "mpris:trackid": GLib.Variant("s", "/com/spotify/track/" + "0" * 22),
+    "mpris:length": GLib.Variant("x", 1000000),
+    "xesam:title": GLib.Variant("s", "Spotifast"),
+    "xesam:artist": GLib.Variant("as", [""]),
+})
+NEEDED = {"mpris:trackid", "mpris:length", "xesam:title", "xesam:artist"}
+
+
+def complete(meta):
+    """Return the metadata if it describes a track, otherwise the last good one."""
+    global last_metadata
+    keys = {meta.get_child_value(i).get_child_value(0).get_string() for i in range(meta.n_children())}
+    if NEEDED <= keys:
+        last_metadata = spotify_metadata(meta)
+    return last_metadata
+
+
 def on_method(conn, sender, path, iface, method, args, invocation):
+    dest = source()
+    if not dest:
+        invocation.return_value(None)
+        return
     try:
-        invocation.return_value(call_src(iface, method, args))
+        invocation.return_value(call_src(dest, iface, method, args))
     except GLib.Error as e:
         invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", e.message)
 
 
 def on_get(conn, sender, path, iface, prop):
-    try:
-        res = call_src(PROPS, "Get", GLib.Variant("(ss)", (iface, prop)))
-        value = res.get_child_value(0).get_variant()
-        return spotify_metadata(value) if prop == "Metadata" else value
-    except GLib.Error:
-        return None
+    value = None
+    dest = source()
+    if dest:
+        try:
+            res = call_src(dest, PROPS, "Get", GLib.Variant("(ss)", (iface, prop)))
+            value = res.get_child_value(0).get_variant()
+        except GLib.Error:
+            pass
+    if prop == "Metadata":
+        return complete(value) if value is not None else last_metadata
+    if value is None and prop == "PlaybackStatus":
+        return GLib.Variant("s", "Paused")
+    if value is None and prop == "Position":
+        return GLib.Variant("x", 0)
+    return value
 
 
 def on_set(conn, sender, path, iface, prop, value):
+    dest = source()
+    if not dest:
+        return False
     try:
-        call_src(PROPS, "Set", GLib.Variant("(ssv)", (iface, prop, value)))
+        call_src(dest, PROPS, "Set", GLib.Variant("(ssv)", (iface, prop, value)))
         return True
     except GLib.Error:
         return False
 
 
 def forward_signal(conn, sender, path, iface, signal, params):
+    if source() != SRC:
+        return
     if signal == "PropertiesChanged":
         name = params.get_child_value(0).get_string()
         changed = params.get_child_value(1)
@@ -135,28 +227,53 @@ def forward_signal(conn, sender, path, iface, signal, params):
             entry = changed.get_child_value(i)
             key = entry.get_child_value(0).get_string()
             value = entry.get_child_value(1).get_variant()
-            props[key] = spotify_metadata(value) if key == "Metadata" else value
+            props[key] = complete(value) if key == "Metadata" else value
         params = GLib.Variant("(sa{sv}as)", (name, props, params.get_child_value(2).unpack()))
     bus.emit_signal(None, PATH, iface, signal, params)
 
 
 def src_changed(conn, sender, path, iface, signal, params):
-    """Only hold the name 'spotify' while Spotifast is running."""
-    set_active(bool(params.unpack()[2]))
+    set_running(bool(params.unpack()[2]))
 
 
-def set_active(active):
+def set_running(now):
+    """Remember whether Spotifast is open."""
+    global running
+    was, running = running, now
+    if was and not now:
+        print("Spotifast closed, keeping the connection open ...", flush=True)
+        paused = {"PlaybackStatus": GLib.Variant("s", "Paused")}
+        bus.emit_signal(None, PATH, PROPS, "PropertiesChanged",
+                        GLib.Variant("(sa{sv}as)", (IFACES[1], paused, [])))
+
+
+def official_open():
+    """Is a process of the official Spotify app running?"""
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                with open(f"/proc/{pid}/comm") as f:
+                    if f.read().strip() == "spotify":
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def update_name():
+    """Hold the name 'spotify', but step aside while the official app is open."""
     global owner_id
-    if active and not owner_id:
+    official = official_open()
+    if official and owner_id:
+        Gio.bus_unown_name(owner_id)
+        owner_id = 0
+        print("Official Spotify opened, stepping aside ...", flush=True)
+    elif not official and not owner_id:
         owner_id = Gio.bus_own_name_on_connection(
             bus, DST, Gio.BusNameOwnerFlags.NONE,  # wait in line if the name is taken
             lambda *a: print("Bridge active", flush=True),
-            lambda *a: print("Name 'spotify' is taken (official app open?), waiting ...",
-                             file=sys.stderr, flush=True))
-    elif not active and owner_id:
-        Gio.bus_unown_name(owner_id)
-        owner_id = 0
-        print("Spotifast closed, waiting ...", flush=True)
+            lambda *a: print("Name 'spotify' is taken, waiting ...", file=sys.stderr, flush=True))
+    return True  # keep checking
 
 
 for info in Gio.DBusNodeInfo.new_for_xml(XML).interfaces:
@@ -172,7 +289,9 @@ bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerC
 has = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                     "NameHasOwner", GLib.Variant("(s)", (SRC,)), None,
                     Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
-set_active(has)
+set_running(has)
+update_name()
+GLib.timeout_add(500, update_name)
 loop.run()
 PYTHON
 
